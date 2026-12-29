@@ -1,0 +1,72 @@
+name: H-FLOW Windows Build
+
+on:
+  push:
+    branches:
+      - main
+      - feature/audio-engine-v0.3.0
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build:
+    name: Build and Test Windows x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository and JUCE
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure CMake
+        run: >
+          cmake -S . -B build -A x64
+          -DHFLOW_BUILD_DESKTOP_APP=ON
+          -DHFLOW_BUILD_TESTS=ON
+
+      - name: Build H-FLOW
+        run: cmake --build build --config Release --parallel 2
+
+      - name: Run automated tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Windows application
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path build -Filter "H-FLOW.exe" -Recurse |
+            Where-Object { $_.FullName -match "[\\/]Release[\\/]" } |
+            Select-Object -First 1
+
+          if (-not $exe) {
+            throw "H-FLOW.exe was not found in the Release build."
+          }
+
+          New-Item -ItemType Directory -Force -Path "dist/H-FLOW-Windows-x64" | Out-Null
+          Copy-Item $exe.FullName "dist/H-FLOW-Windows-x64/H-FLOW.exe"
+
+          @"
+          H-FLOW
+          Publisher: HF COMMUNITY
+
+          Windows x64 Release Build
+
+          Run H-FLOW.exe to launch the application.
+          This is a testing build. Audio device and runtime compatibility
+          must be verified on a Windows PC.
+          "@ | Set-Content "dist/H-FLOW-Windows-x64/README.txt"
+
+          Compress-Archive `
+            -Path "dist/H-FLOW-Windows-x64/*" `
+            -DestinationPath "dist/H-FLOW-Windows-x64.zip" `
+            -Force
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: H-FLOW-Windows-x64
+          path: dist/H-FLOW-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14

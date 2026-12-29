@@ -11,6 +11,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(hflow_core
     Source/Core/SampleAnalyzer.cpp
+    Source/Core/AudioEngine.cpp
+    Source/Core/TrackManager.cpp
+    Source/Core/Arrangement.cpp
+    Source/Core/MusicalTime.cpp
+    Source/Core/ProjectSettings.cpp
+    Source/Core/MultitrackRenderer.cpp
 )
 
 target_include_directories(hflow_core PUBLIC
@@ -26,6 +32,22 @@ if(HFLOW_BUILD_TESTS)
     )
     target_link_libraries(hflow_core_tests PRIVATE hflow_core)
     add_test(NAME hflow_core_tests COMMAND hflow_core_tests)
+    add_executable(hflow_audio_engine_tests Tests/AudioEngineTests.cpp)
+target_link_libraries(hflow_audio_engine_tests PRIVATE hflow_core)
+add_test(NAME hflow_audio_engine_tests COMMAND hflow_audio_engine_tests)
+    add_executable(hflow_track_manager_tests Tests/TrackManagerTests.cpp)
+    target_link_libraries(hflow_track_manager_tests PRIVATE hflow_core)
+    add_test(NAME hflow_track_manager_tests COMMAND hflow_track_manager_tests)
+    add_executable(hflow_arrangement_tests Tests/ArrangementTests.cpp)
+    target_link_libraries(hflow_arrangement_tests PRIVATE hflow_core)
+    add_test(NAME hflow_arrangement_tests COMMAND hflow_arrangement_tests)
+    add_executable(hflow_project_settings_tests Tests/ProjectSettingsTests.cpp)
+    target_link_libraries(hflow_project_settings_tests PRIVATE hflow_core)
+    add_test(NAME hflow_project_settings_tests COMMAND hflow_project_settings_tests)
+
+    add_executable(hflow_multitrack_renderer_tests Tests/MultitrackRendererTests.cpp)
+    target_link_libraries(hflow_multitrack_renderer_tests PRIVATE hflow_core)
+    add_test(NAME hflow_multitrack_renderer_tests COMMAND hflow_multitrack_renderer_tests)
 endif()
 
 if(HFLOW_BUILD_DESKTOP_APP)

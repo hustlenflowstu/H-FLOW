@@ -1,6 +1,7 @@
 #include "MainComponent.h"
 
 #include <cstdint>
+#include <algorithm>
 
 namespace
 {
@@ -25,6 +26,99 @@ namespace hflow::app
 MainComponent::MainComponent()
 {
     formatManager.registerBasicFormats();
+
+    // Workspace navigation
+    styleButton(studioButton, true);
+    styleButton(soundToMusicButton);
+
+    addAndMakeVisible(studioButton);
+    addAndMakeVisible(soundToMusicButton);
+
+    studioButton.onClick = [this]
+    {
+        showWorkspace(Workspace::studio);
+    };
+
+    soundToMusicButton.onClick = [this]
+    {
+        showWorkspace(Workspace::soundToMusic);
+    };
+
+    // Studio transport
+    styleButton(playButton, true);
+    styleButton(recordButton);
+    styleButton(studioStopButton);
+
+    addAndMakeVisible(playButton);
+    addAndMakeVisible(recordButton);
+    addAndMakeVisible(studioStopButton);
+
+    bpmLabel.setText("BPM", juce::dontSendNotification);
+    bpmLabel.setColour(juce::Label::textColourId, mutedColour);
+    addAndMakeVisible(bpmLabel);
+
+    bpmSlider.setRange(40.0, 240.0, 1.0);
+    bpmSlider.setValue(120.0);
+    bpmSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 55, 24);
+    bpmSlider.setColour(juce::Slider::trackColourId, orangeColour);
+    bpmSlider.setColour(juce::Slider::thumbColourId, orangeColour);
+    addAndMakeVisible(bpmSlider);
+
+    // Studio track creation controls
+    styleButton(addTrackButton, true);
+    styleButton(addAudioTrackButton);
+    styleButton(addBeatTrackButton);
+    styleButton(add808TrackButton);
+    styleButton(addMelodyTrackButton);
+    styleButton(addVocalTrackButton);
+
+    addAndMakeVisible(addTrackButton);
+    addAndMakeVisible(addAudioTrackButton);
+    addAndMakeVisible(addBeatTrackButton);
+    addAndMakeVisible(add808TrackButton);
+    addAndMakeVisible(addMelodyTrackButton);
+    addAndMakeVisible(addVocalTrackButton);
+
+    styleButton(importStudioButton, true);
+    addAndMakeVisible(importStudioButton);
+    importStudioButton.onClick = [this] { importStudioAudio(); };
+
+    const auto createTrack = [this](const juce::String& name)
+    {
+        selectedTrackId = trackManager.createTrack(name.toStdString());
+        rebuildStudioPlaybackPlan();
+        repaint();
+    };
+
+    addTrackButton.onClick = [createTrack] { createTrack("Audio Track"); };
+    addAudioTrackButton.onClick = [createTrack] { createTrack("Audio Track"); };
+    addBeatTrackButton.onClick = [createTrack] { createTrack("Beat"); };
+    add808TrackButton.onClick = [createTrack] { createTrack("808"); };
+    addMelodyTrackButton.onClick = [createTrack] { createTrack("Melody"); };
+    addVocalTrackButton.onClick = [createTrack] { createTrack("Vocal"); };
+
+    playButton.onClick = [this]
+    {
+        if (activePlaybackPlan.load(std::memory_order_acquire) == nullptr)
+        {
+            setStatus("Import audio into Studio before playback.");
+            return;
+        }
+        {
+            const juce::ScopedLock lock(audioBufferLock);
+            isPlaying = false;
+        }
+        studioTimelineCursor.store(0, std::memory_order_release);
+        studioPlaying.store(true, std::memory_order_release);
+        setStatus("Studio playback started.");
+    };
+
+    studioStopButton.onClick = [this]
+    {
+        studioPlaying.store(false, std::memory_order_release);
+        setStatus("Studio playback stopped.");
+    };
+
 
     brandLabel.setText("H-FLOW", juce::dontSendNotification);
     brandLabel.setFont(juce::FontOptions(38.0f, juce::Font::bold));
@@ -85,6 +179,7 @@ MainComponent::MainComponent()
     exportButton.setEnabled(false);
 
     setSize(1180, 760);
+    showWorkspace(Workspace::studio);
     setAudioChannels(0, 2);
 }
 
@@ -104,6 +199,26 @@ void MainComponent::getNextAudioBlock(const juce::AudioSourceChannelInfo& info)
         return;
 
     info.clearActiveBufferRegion();
+
+    if (studioPlaying.load(std::memory_order_acquire))
+    {
+        const auto* plan = activePlaybackPlan.load(std::memory_order_acquire);
+        if (plan == nullptr || info.buffer->getNumChannels() < 2)
+        {
+            studioPlaying.store(false, std::memory_order_release);
+            return;
+        }
+
+        const auto start = studioTimelineCursor.load(std::memory_order_relaxed);
+        auto* left = info.buffer->getWritePointer(0, info.startSample);
+        auto* right = info.buffer->getWritePointer(1, info.startSample);
+        hflow::core::MultitrackRenderer::render(
+            *plan, left, right, start, static_cast<std::size_t>(info.numSamples), deviceSampleRate);
+        studioTimelineCursor.store(start + static_cast<std::uint64_t>(info.numSamples),
+                                   std::memory_order_release);
+        return;
+    }
+
     const juce::ScopedLock lock(audioBufferLock);
 
     if (! isPlaying || loadedAudio.getNumSamples() == 0 || loadedSampleRate <= 0.0)
@@ -143,43 +258,172 @@ void MainComponent::releaseResources() {}
 void MainComponent::paint(juce::Graphics& g)
 {
     g.fillAll(backgroundColour);
-    g.setColour(orangeColour.withAlpha(0.75f));
+
+    g.setColour(orangeColour.withAlpha(0.5f));
     g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1.0f), 12.0f, 1.5f);
 
     g.setColour(panelColour);
-    g.fillRoundedRectangle(28.0f, 132.0f, static_cast<float>(getWidth() - 56), 500.0f, 14.0f);
+    g.fillRoundedRectangle(20.0f, 112.0f,
+        static_cast<float>(getWidth() - 40),
+        static_cast<float>(getHeight() - 132),12.0f);
 
+    if (currentWorkspace == Workspace::studio)
+        drawStudio(g);
+    else
+        drawSoundToMusic(g);
+}
+
+void MainComponent::drawStudio(juce::Graphics& g)
+{
+    g.setColour(textColour);
+    g.setFont(juce::FontOptions(22.0f, juce::Font::bold));
+    g.drawText("STUDIO ARRANGEMENT", 36, 128, 400, 32,
+        juce::Justification::centredLeft);
+
+    g.setColour(mutedColour);
+    g.setFont(juce::FontOptions(12.0f));
+    g.drawText("CREATE YOUR MUSIC  /  MULTITRACK WORKSPACE",
+        36, 160, 500, 22, juce::Justification::centredLeft);
+
+    // Timeline ruler
+    const int timelineX = 270;
+    const int timelineY = 220;
+    const int timelineWidth = getWidth() - timelineX - 35;
+    const int trackHeight = 72;
+
+    g.setColour(juce::Colour(0xff202026));
+    g.fillRect(timelineX, timelineY, timelineWidth, 32);
+
+    g.setColour(mutedColour);
+    g.setFont(juce::FontOptions(11.0f));
+
+    for (int bar = 1; bar <= 16; ++bar)
+    {
+        const int x = timelineX + (bar - 1) * 64;
+
+        g.drawVerticalLine(x, timelineY,
+            static_cast<float>(getHeight() - 35));
+
+        g.drawText(juce::String(bar), x + 5, timelineY + 5,
+            35, 20, juce::Justification::centredLeft);
+    }
+
+    // Track rows
+    const auto& tracks = trackManager.getTracks();
+
+    for (std::size_t i = 0; i < tracks.size(); ++i)
+    {
+        const int y = timelineY + 32 + static_cast<int>(i) * trackHeight;
+
+        g.setColour(juce::Colour(0xff19191f));
+        g.fillRect(30, y, getWidth() - 65, trackHeight - 2);
+
+        g.setColour(juce::Colour(0xff303038));
+        g.drawHorizontalLine(y + trackHeight - 2,
+            30.0f, static_cast<float>(getWidth() - 35));
+
+        g.setColour(textColour);
+        g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+
+        g.drawText(tracks[i].name, 42, y + 8, 200, 22,
+            juce::Justification::centredLeft);
+
+        g.setColour(mutedColour);
+        g.setFont(juce::FontOptions(10.0f));
+
+        g.drawText("AUDIO TRACK", 42, y + 32, 180, 18,
+            juce::Justification::centredLeft);
+
+        const double bpm = juce::jlimit(40.0, 240.0, bpmSlider.getValue());
+        const double samplesPerBar = 48000.0 * 60.0 / bpm * 4.0;
+        for (const auto& clip : arrangement.getClips())
+        {
+            if (clip.trackId != tracks[i].id)
+                continue;
+            const auto clipX = static_cast<float>(timelineX +
+                (static_cast<double>(clip.startSample) / samplesPerBar) * 64.0);
+            const auto clipWidth = static_cast<float>(
+                (static_cast<double>(clip.lengthSamples) / samplesPerBar) * 64.0);
+            juce::Rectangle<float> clipBounds(clipX, static_cast<float>(y + 8),
+                juce::jmax(8.0f, clipWidth), 48.0f);
+            clipBounds = clipBounds.getIntersection(
+                juce::Rectangle<float>(static_cast<float>(timelineX), static_cast<float>(y + 2),
+                                       static_cast<float>(timelineWidth), 66.0f));
+            if (!clipBounds.isEmpty())
+            {
+                g.setColour(orangeColour.withAlpha(0.78f));
+                g.fillRoundedRectangle(clipBounds, 5.0f);
+                g.setColour(textColour);
+                g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+                g.drawText("AUDIO CLIP", clipBounds.reduced(6.0f),
+                           juce::Justification::centredLeft, true);
+            }
+        }
+    }
+
+    if (tracks.empty())
+    {
+        g.setColour(mutedColour);
+        g.setFont(juce::FontOptions(14.0f));
+
+        g.drawText("NO TRACKS YET  -  ADD A TRACK TO START",
+            290, timelineY + 100, timelineWidth - 30, 40,
+            juce::Justification::centred);
+    }
+
+    g.setColour(orangeColour);
+    g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
+
+    g.drawText("H-FLOW  /  STUDIO DEVELOPMENT",
+        36, getHeight() - 32, 400, 20,
+        juce::Justification::centredLeft);
+}
+
+void MainComponent::drawSoundToMusic(juce::Graphics& g)
+{
     g.setColour(textColour);
     g.setFont(juce::FontOptions(23.0f, juce::Font::bold));
-    g.drawText("Turn any recording into playable sounds.", 58, 158, getWidth() - 116, 34,
-               juce::Justification::centredLeft);
+
+    g.drawText("Turn any recording into playable sounds.",
+        38, 128, getWidth() - 76, 34,
+        juce::Justification::centredLeft);
 
     g.setColour(mutedColour);
     g.setFont(juce::FontOptions(13.0f));
-    g.drawText("Import a sound, detect its hits, preview each slice and export a drum kit.",
-               58, 194, getWidth() - 116, 24, juce::Justification::centredLeft);
 
-    const juce::Rectangle<float> waveformArea { 58.0f, 300.0f,
-                                                static_cast<float>(getWidth() - 116), 245.0f };
+    g.drawText(
+        "Import a sound, detect its hits, preview each slice and export a drum kit.",
+        38, 164, getWidth() - 76, 24,
+        juce::Justification::centredLeft);
+
+    juce::Rectangle<float> waveformArea {
+        38.0f, 300.0f,
+        static_cast<float>(getWidth() - 76), 245.0f
+    };
+
     g.setColour(backgroundColour.brighter(0.035f));
     g.fillRoundedRectangle(waveformArea, 9.0f);
+
     g.setColour(juce::Colour(0xff303036));
     g.drawRoundedRectangle(waveformArea, 9.0f, 1.0f);
 
     drawWaveform(g, waveformArea.reduced(10.0f));
 
-    g.setColour(mutedColour);
-    g.setFont(juce::FontOptions(11.0f));
-    const auto sliceCount = slicePoints.size() > 1 ? static_cast<int>(slicePoints.size() - 1) : 0;
-    g.drawText(loadedFileName.isEmpty() ? "NO AUDIO LOADED" : loadedFileName,
-               60, 265, getWidth() - 300, 22, juce::Justification::centredLeft);
-    g.drawText(juce::String(sliceCount) + " SLICES", getWidth() - 180, 265, 120, 22,
-               juce::Justification::centredRight);
+    const auto sliceCount = slicePoints.size() > 1
+        ? static_cast<int>(slicePoints.size() - 1) : 0;
 
     g.setColour(mutedColour);
-    g.setFont(juce::FontOptions(12.0f));
-    g.drawText("SOUND TO DRUM  /  v0.2.0 DEVELOPMENT", 58, 570, getWidth() - 116, 22,
-               juce::Justification::centredLeft);
+    g.setFont(juce::FontOptions(11.0f));
+
+    g.drawText(
+        loadedFileName.isEmpty() ? "NO AUDIO LOADED" : loadedFileName,
+        40, 265, getWidth() - 250, 22,
+        juce::Justification::centredLeft);
+
+    g.drawText(
+        juce::String(sliceCount) + " SLICES",
+        getWidth() - 180, 265, 120, 22,
+        juce::Justification::centredRight);
 }
 
 void MainComponent::drawWaveform(juce::Graphics& g, juce::Rectangle<float> area)
@@ -234,21 +478,168 @@ void MainComponent::drawWaveform(juce::Graphics& g, juce::Rectangle<float> area)
 
 void MainComponent::resized()
 {
-    brandLabel.setBounds(34, 22, 300, 54);
-    taglineLabel.setBounds(38, 78, 500, 24);
-    importButton.setBounds(58, 232, 170, 36);
-    detectButton.setBounds(240, 232, 150, 36);
-    previewButton.setBounds(402, 232, 150, 36);
-    stopButton.setBounds(564, 232, 90, 36);
-    exportButton.setBounds(666, 232, 160, 36);
-    sensitivityLabel.setBounds(850, 229, 110, 20);
-    sensitivitySlider.setBounds(850, 246, 260, 28);
-    statusLabel.setBounds(58, 650, getWidth() - 116, 32);
+    brandLabel.setBounds(30, 18, 210, 48);
+    taglineLabel.setBounds(34, 65, 420, 20);
+
+    studioButton.setBounds(getWidth() - 310, 22, 100, 32);
+    soundToMusicButton.setBounds(getWidth() - 200, 22, 165, 32);
+
+    playButton.setBounds(30, 105, 75, 30);
+    recordButton.setBounds(112, 105, 85, 30);
+    studioStopButton.setBounds(204, 105, 75, 30);
+
+    bpmLabel.setBounds(300, 108, 40, 24);
+    bpmSlider.setBounds(342, 105, 140, 28);
+
+    addTrackButton.setBounds(30, 166, 130, 30);
+    addAudioTrackButton.setBounds(170, 166, 75, 30);
+    addBeatTrackButton.setBounds(250, 166, 75, 30);
+    add808TrackButton.setBounds(330, 166, 65, 30);
+    addMelodyTrackButton.setBounds(400, 166, 85, 30);
+    addVocalTrackButton.setBounds(490, 166, 75, 30);
+    importStudioButton.setBounds(575, 166, 140, 30);
+
+    importButton.setBounds(38, 232, 170, 36);
+    detectButton.setBounds(220, 232, 150, 36);
+    previewButton.setBounds(382, 232, 150, 36);
+    stopButton.setBounds(544, 232, 90, 36);
+    exportButton.setBounds(646, 232, 160, 36);
+
+    sensitivityLabel.setBounds(825, 229, 110, 20);
+    sensitivitySlider.setBounds(825, 246, 260, 28);
+
+    statusLabel.setBounds(
+        38, getHeight() - 50, getWidth() - 76, 32);
+}
+
+void MainComponent::showWorkspace(Workspace workspace)
+{
+    currentWorkspace = workspace;
+
+    const bool studio = workspace == Workspace::studio;
+    if (studio)
+    {
+        const juce::ScopedLock lock(audioBufferLock);
+        isPlaying = false;
+    }
+    else
+    {
+        studioPlaying.store(false, std::memory_order_release);
+    }
+
+    studioButton.setColour(
+        juce::TextButton::buttonColourId,
+        studio ? orangeColour : panelColour);
+
+    soundToMusicButton.setColour(
+        juce::TextButton::buttonColourId,
+        studio ? panelColour : orangeColour);
+
+    playButton.setVisible(studio);
+    recordButton.setVisible(studio);
+    studioStopButton.setVisible(studio);
+    bpmLabel.setVisible(studio);
+    bpmSlider.setVisible(studio);
+
+    addTrackButton.setVisible(studio);
+    addAudioTrackButton.setVisible(studio);
+    addBeatTrackButton.setVisible(studio);
+    add808TrackButton.setVisible(studio);
+    addMelodyTrackButton.setVisible(studio);
+    addVocalTrackButton.setVisible(studio);
+    importStudioButton.setVisible(studio);
+
+    importButton.setVisible(!studio);
+    detectButton.setVisible(!studio);
+    previewButton.setVisible(!studio);
+    stopButton.setVisible(!studio);
+    exportButton.setVisible(!studio);
+    sensitivityLabel.setVisible(!studio);
+    sensitivitySlider.setVisible(!studio);
+
+    statusLabel.setVisible(true);
+
+    resized();
+    repaint();
 }
 
 void MainComponent::setStatus(const juce::String& message)
 {
     statusLabel.setText(message, juce::dontSendNotification);
+}
+
+void MainComponent::rebuildStudioPlaybackPlan()
+{
+    auto plan = std::make_unique<hflow::core::PlaybackPlan>();
+    if (! plan->build(studioAudioSources, trackManager.getTracks(), arrangement))
+    {
+        activePlaybackPlan.store(nullptr, std::memory_order_release);
+        setStatus("Studio playback plan could not be built. Check tracks and clips.");
+        return;
+    }
+
+    const auto* publishedPlan = plan.get();
+    retainedPlaybackPlans.push_back(std::move(plan));
+    activePlaybackPlan.store(publishedPlan, std::memory_order_release);
+}
+
+void MainComponent::importStudioAudio()
+{
+    auto chooser = std::make_shared<juce::FileChooser>(
+        "Import audio into Studio", juce::File{}, "*.wav;*.aif;*.aiff");
+
+    chooser->launchAsync(juce::FileBrowserComponent::openMode
+                         | juce::FileBrowserComponent::canSelectFiles,
+        [this, chooser](const juce::FileChooser& result)
+        {
+            const auto file = result.getResult();
+            if (! file.existsAsFile())
+                return;
+
+            std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+            if (reader == nullptr || reader->sampleRate <= 0.0 || reader->numChannels == 0)
+            {
+                setStatus("Could not read the selected Studio audio file.");
+                return;
+            }
+
+            constexpr double maxImportSeconds = 600.0;
+            const auto maxSamples = static_cast<juce::int64>(maxImportSeconds * reader->sampleRate);
+            const auto length = static_cast<int>(juce::jmin(reader->lengthInSamples, maxSamples));
+            if (length <= 0)
+            {
+                setStatus("The selected file contains no readable audio.");
+                return;
+            }
+
+            juce::AudioBuffer<float> audio(static_cast<int>(reader->numChannels), length);
+            reader->read(&audio, 0, length, 0, true, true);
+
+            if (selectedTrackId == 0 || trackManager.getTrack(selectedTrackId) == nullptr)
+                selectedTrackId = trackManager.createTrack("Audio Track");
+
+            hflow::core::AudioSourceData source;
+            source.id = nextStudioSourceId++;
+            source.sampleRate = reader->sampleRate;
+            source.channels.resize(static_cast<std::size_t>(audio.getNumChannels()));
+            for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+            {
+                auto& destination = source.channels[static_cast<std::size_t>(channel)];
+                destination.resize(static_cast<std::size_t>(length));
+                std::copy_n(audio.getReadPointer(channel), static_cast<std::size_t>(length),
+                            destination.data());
+            }
+
+            const auto sourceId = source.id;
+            const auto timelineLength = static_cast<std::uint64_t>(std::max(
+                1.0, std::round(static_cast<double>(length) * 48000.0 / reader->sampleRate)));
+            studioAudioSources.push_back(std::move(source));
+            arrangement.addClip(selectedTrackId, sourceId, 0, timelineLength);
+            studioPlaying.store(false, std::memory_order_release);
+            rebuildStudioPlaybackPlan();
+            setStatus("Imported " + file.getFileName() + " into Studio at Bar 1. Press PLAY to listen.");
+            repaint();
+        });
 }
 
 void MainComponent::importSound()
